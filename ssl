@@ -1,0 +1,60 @@
+import datetime
+import socket
+import ssl
+from urllib.parse import urlparse
+
+from app.db import SessionLocal, Website
+
+
+def get_ssl_not_after(hostname: str, port: int = 443, timeout: int = 10):
+    context = ssl.create_default_context()
+    with socket.create_connection((hostname, port), timeout=timeout) as sock:
+        with context.wrap_socket(sock, server_hostname=hostname) as ssock:
+            cert = ssock.getpeercert()
+    # notAfter наприклад: 'Nov 18 12:00:00 2025 GMT'
+    not_after_str = cert.get("notAfter")
+    if not not_after_str:
+        return None
+    return datetime.datetime.strptime(not_after_str, "%b %d %H:%M:%S %Y %Z")
+
+
+def check_ssl_all():
+    db = SessionLocal()
+    try:
+        websites = db.query(Website).filter(Website.is_active == True).all()  # noqa
+        now = datetime.datetime.utcnow()
+        print(f"[{now}] SSL check for {len(websites)} website(s)")
+
+        for site in websites:
+            if not site.url.lower().startswith("https://"):
+                continue
+
+            parsed = urlparse(site.url)
+            host = parsed.hostname
+            port = parsed.port or 443
+            if not host:
+                print(f"  Skip {site.url}: cannot parse host")
+                continue
+
+            print(f"  Checking SSL for {host}:{port} ...", end=" ")
+            try:
+                not_after = get_ssl_not_after(host, port)
+                site.ssl_not_after = not_after
+                site.ssl_last_checked = now
+                if not_after:
+                    days_left = (not_after - now).days
+                    print(f"expires in {days_left} days ({not_after})")
+                else:
+                    print("no notAfter in cert")
+            except Exception as e:
+                site.ssl_last_checked = now
+                site.ssl_not_after = None
+                print(f"ERROR: {e}")
+
+        db.commit()
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    check_ssl_all()
