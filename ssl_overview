@@ -1,0 +1,667 @@
+import datetime
+from datetime import timedelta
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.auth import CurrentUser, get_current_user
+from app.db import SessionLocal, Website, User
+from app.ui_layout import BASE_HEAD, NAVBAR, extract_domain, format_dt, format_dt_for_user
+
+router = APIRouter()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def _log_event(
+    db: Session,
+    website_id: int | None,
+    user_id: int | None,
+    event_type: str,
+    status: str,
+    message: str,
+) -> None:
+    """
+    Спрощений логер подій у таблицю ssl_logs.
+    """
+    now = datetime.datetime.utcnow().isoformat(timespec="seconds")
+    db.execute(
+        text(
+            """
+            INSERT INTO ssl_logs (website_id, user_id, event_type, status, message, created_at)
+            VALUES (:website_id, :user_id, :event_type, :status, :message, :created_at)
+            """
+        ),
+        {
+            "website_id": website_id,
+            "user_id": user_id,
+            "event_type": event_type,
+            "status": status,
+            "message": message[:500],
+            "created_at": now,
+        },
+    )
+
+
+@router.get("/ssl", response_class=HTMLResponse)
+def ssl_overview(
+    request: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Overview SSL/Domain:
+    - картки зверху (HTTPS total, SSL expired, SSL < 7, SSL < 30, Domains ...)
+    - таблиця з кольоровими бейджами
+    - інфо-блоки під кнопкою: черга, перевірки за 24h, час останнього ручного refresh, останній GLOBAL_ENQUEUE
+    """
+
+    now = datetime.datetime.utcnow()
+
+    # ---------- Статистика по користувачу (manual refresh, черга, перевірки за 24h) ----------
+    user_row = db.query(User).filter(User.id == current_user.id).first()
+    last_manual_refresh_raw = getattr(user_row, "ssl_last_refresh_at", None) if user_row else None
+    if last_manual_refresh_raw:
+        # Значення може бути або datetime, або ISO-строка
+        try:
+            import datetime as _dt
+            if isinstance(last_manual_refresh_raw, str):
+                dt_mr = _dt.datetime.fromisoformat(last_manual_refresh_raw)
+            else:
+                dt_mr = last_manual_refresh_raw
+            last_manual_refresh_str = format_dt_for_user(dt_mr, current_user)
+        except Exception:
+            # у разі проблем показуємо як є
+            last_manual_refresh_str = str(last_manual_refresh_raw)
+    else:
+        last_manual_refresh_str = "never"
+
+
+    # Черга для поточного юзера
+    queue_row = db.execute(
+        text(
+            """
+            SELECT
+              SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_cnt,
+              SUM(CASE WHEN status='processing' THEN 1 ELSE 0 END) AS processing_cnt
+            FROM ssl_refresh_queue
+            WHERE user_id = :uid
+            """
+        ),
+        {"uid": current_user.id},
+    ).first()
+
+    pending_cnt = int(queue_row[0]) if queue_row and queue_row[0] is not None else 0
+    processing_cnt = int(queue_row[1]) if queue_row and queue_row[1] is not None else 0
+
+    # Перевірки за останні 24h (ssl_check + whois_check)
+    since_24 = (now - timedelta(hours=24)).isoformat(timespec="seconds")
+    checks_row = db.execute(
+        text(
+            """
+            SELECT
+              SUM(CASE WHEN event_type='ssl_check' THEN 1 ELSE 0 END) AS ssl_cnt,
+              SUM(CASE WHEN event_type='whois_check' THEN 1 ELSE 0 END) AS whois_cnt
+            FROM ssl_logs
+            WHERE user_id = :uid AND created_at >= :since_24
+            """
+        ),
+        {"uid": current_user.id, "since_24": since_24},
+    ).first()
+
+    ssl_cnt_24 = int(checks_row[0]) if checks_row and checks_row[0] is not None else 0
+    whois_cnt_24 = int(checks_row[1]) if checks_row and checks_row[1] is not None else 0
+
+    # Останній GLOBAL_ENQUEUE (глобальний авто-ран воркера)
+    global_row = db.execute(
+        text(
+            """
+            SELECT created_at
+            FROM ssl_logs
+            WHERE event_type = 'GLOBAL_ENQUEUE'
+            ORDER BY id DESC
+            LIMIT 1
+            """
+        )
+    ).first()
+    last_global_auto_raw = global_row[0] if global_row and global_row[0] else None
+    if last_global_auto_raw:
+        try:
+            import datetime as _dt
+            if isinstance(last_global_auto_raw, str):
+                dt_ga = _dt.datetime.fromisoformat(last_global_auto_raw)
+            else:
+                dt_ga = last_global_auto_raw
+            last_global_auto = format_dt_for_user(dt_ga, current_user)
+        except Exception:
+            last_global_auto = str(last_global_auto_raw)
+    else:
+        last_global_auto = "never"
+
+
+    # ---------- Alert за результатом /ssl/refresh (через query params) ----------
+    msg = request.query_params.get("msg")
+    added = request.query_params.get("added") or "0"
+
+    alert_html = ""
+    if msg == "rate_limited":
+        alert_html = f"""
+        <div class="alert alert-warning alert-dismissible fade show mt-2" role="alert">
+          Ви вже оновлювали SSL / WHOIS менш ніж 15 хвилин тому. Зачекайте перед наступним запуском.
+          <br><small class="ssl-alert-meta">Last manual refresh: {last_manual_refresh_str}</small>
+          <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+        </div>
+        """
+    elif msg == "queued":
+        alert_html = f"""
+        <div class="alert alert-info alert-dismissible fade show mt-2" role="alert">
+          Запущено оновлення SSL / WHOIS. Додано в чергу <strong>{added}</strong> сайті(в).
+          <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+        </div>
+        """
+    elif msg == "noop":
+        alert_html = """
+        <div class="alert alert-secondary alert-dismissible fade show mt-2" role="alert">
+          Нових задач для оновлення SSL / WHOIS не додано. Або в тебе немає HTTPS-сайтів, або всі вже в черзі / обробці.
+          <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+        </div>
+        """
+
+    # ---------- Основний список сайтів і summary-картки ----------
+    q = db.query(Website).order_by(Website.id)
+    if not current_user.is_admin:
+        q = q.filter(Website.user_id == current_user.id)
+
+    websites = q.all()
+
+    https_total = 0
+    ssl_expired = 0
+    ssl_lt7 = 0
+    ssl_lt30 = 0
+
+    domain_total = 0
+    domain_expired = 0
+    domain_lt30 = 0
+    domain_unknown = 0
+
+    rows_html = ""
+
+    for w in websites:
+        url = w.url or ""
+        domain = extract_domain(url) or "-"
+        is_https = url.lower().startswith("https://")
+
+        ssl_expiry = getattr(w, "ssl_not_after", None)
+        ssl_last = getattr(w, "ssl_last_checked", None)
+
+        domain_expiry = getattr(w, "domain_expires_at", None)
+        registrar = getattr(w, "domain_registrar", None) or "-"
+
+        # ----- SSL status badge -----
+        if not is_https:
+            ssl_status_label = "non-HTTPS"
+            ssl_badge_class = "bg-secondary"
+        else:
+            https_total += 1
+            if ssl_expiry:
+                days_left = (ssl_expiry.date() - now.date()).days
+                if days_left < 0:
+                    ssl_status_label = f"expired {abs(days_left)}d"
+                    ssl_badge_class = "bg-danger"
+                    ssl_expired += 1
+                elif days_left < 7:
+                    ssl_status_label = f"{days_left}d"
+                    ssl_badge_class = "bg-danger"
+                    ssl_lt7 += 1
+                elif days_left < 30:
+                    ssl_status_label = f"{days_left}d"
+                    ssl_badge_class = "bg-warning text-dark"
+                    ssl_lt30 += 1
+                else:
+                    ssl_status_label = f"{days_left}d"
+                    ssl_badge_class = "bg-success"
+            else:
+                ssl_status_label = "no data"
+                ssl_badge_class = "bg-secondary"
+
+        ssl_not_after_str = format_dt_for_user(ssl_expiry, current_user) if ssl_expiry else "-"
+        ssl_last_str = format_dt_for_user(ssl_last, current_user) if ssl_last else "-"
+
+        # ----- Domain / WHOIS badge -----
+        if domain_expiry:
+            domain_total += 1
+            d_days_left = (domain_expiry.date() - now.date()).days
+            if d_days_left < 0:
+                dom_status_label = f"expired {abs(d_days_left)}d"
+                dom_badge_class = "bg-danger"
+                domain_expired += 1
+            elif d_days_left < 30:
+                dom_status_label = f"<30d ({d_days_left})"
+                dom_badge_class = "bg-danger"
+                domain_lt30 += 1
+            elif d_days_left < 90:
+                dom_status_label = f"<90d ({d_days_left})"
+                dom_badge_class = "bg-warning text-dark"
+            else:
+                dom_status_label = f"{d_days_left}d"
+                dom_badge_class = "bg-success"
+            domain_expiry_str = format_dt_for_user(domain_expiry, current_user)
+        else:
+            dom_status_label = "no data"
+            dom_badge_class = "bg-secondary"
+            domain_unknown += 1
+            domain_expiry_str = "-"
+
+        local_id = getattr(w, "user_site_number", None) or w.id
+
+        rows_html += f"""
+        <tr>
+          <td>#{local_id}</td>
+          <td>
+            <a href="/ssl/u/{local_id}" class="text-decoration-none">{w.url or '-'}</a><br>
+            <small class="text-muted-small">{w.name or ''}</small>
+          </td>
+          <td><small>{domain}</small></td>
+          <td>{ssl_not_after_str}</td>
+          <td>
+            <a href="/ssl/u/{local_id}" style="text-decoration:none">
+              <span class="badge {ssl_badge_class}">{ssl_status_label}</span>
+            </a>
+          </td>
+          <td>{ssl_last_str}</td>
+          <td>{domain_expiry_str}</td>
+          <td>
+            <a href="/ssl/u/{local_id}" style="text-decoration:none">
+              <span class="badge {dom_badge_class}">{dom_status_label}</span>
+            </a>
+          </td>
+          <td>{registrar}</td>
+        </tr>
+        """
+
+    # ---------- Картки «як у Groups» ----------
+
+    stats_cards_html = f"""
+    <div class="row g-3 mb-3">
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--muted">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">QUEUE (YOUR SITES)</div>
+            <div class="ssl-stat-value ssl-stat-value--blue">{pending_cnt}</div>
+            <div class="ssl-stat-sub">pending / processing: {pending_cnt} / {processing_cnt}</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--muted">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">CHECKS LAST 24H</div>
+            <div class="ssl-stat-value ssl-stat-value--blue">{ssl_cnt_24 + whois_cnt_24}</div>
+            <div class="ssl-stat-sub">SSL: {ssl_cnt_24}, WHOIS: {whois_cnt_24}</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--muted">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">LAST MANUAL REFRESH</div>
+            <div class="ssl-stat-value ssl-stat-value--green" style="font-size:1.1rem;">{last_manual_refresh_str}</div>
+            <div class="ssl-stat-sub">Local time of your last manual queue start</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--muted">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">LAST GLOBAL AUTO</div>
+            <div class="ssl-stat-value ssl-stat-value--green" style="font-size:1.1rem;">{last_global_auto}</div>
+            <div class="ssl-stat-sub">Local time of last GLOBAL_ENQUEUE run</div>
+          </div>
+        </div>
+      </div>
+    </div>
+    """
+
+    ssl_summary = f"""
+    <div class="row g-3 mb-3 mt-1">
+      <div class="col-md-3">
+        <div class="card ssl-stat-card">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">HTTPS TOTAL</div>
+            <div class="ssl-stat-value ssl-stat-value--blue">{https_total}</div>
+            <div class="ssl-stat-sub">Кількість HTTPS сайтів</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--danger">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">SSL EXPIRED</div>
+            <div class="ssl-stat-value ssl-stat-value--red">{ssl_expired}</div>
+            <div class="ssl-stat-sub">Сертифікат вже протермінований</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--danger">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">SSL &lt; 7 DAYS</div>
+            <div class="ssl-stat-value ssl-stat-value--red">{ssl_lt7}</div>
+            <div class="ssl-stat-sub">Менше тижня до завершення</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--warn">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">SSL &lt; 30 DAYS</div>
+            <div class="ssl-stat-value ssl-stat-value--blue">{ssl_lt30}</div>
+            <div class="ssl-stat-sub">Менше місяця до завершення</div>
+          </div>
+        </div>
+      </div>
+    </div>
+    """
+
+    domain_summary = f"""
+    <div class="row g-3 mb-3">
+      <div class="col-md-3">
+        <div class="card ssl-stat-card">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">DOMAINS TOTAL</div>
+            <div class="ssl-stat-value ssl-stat-value--blue">{domain_total}</div>
+            <div class="ssl-stat-sub">Доменів з відомим WHOIS</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--danger">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">DOMAINS EXPIRED</div>
+            <div class="ssl-stat-value ssl-stat-value--red">{domain_expired}</div>
+            <div class="ssl-stat-sub">Домен вже протермінований</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--warn">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">DOMAINS &lt; 30 DAYS</div>
+            <div class="ssl-stat-value ssl-stat-value--blue">{domain_lt30}</div>
+            <div class="ssl-stat-sub">Менше місяця до завершення</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-3">
+        <div class="card ssl-stat-card ssl-stat-card--muted">
+          <div class="card-body py-3 px-3">
+            <div class="ssl-stat-label">DOMAINS NO DATA</div>
+            <div class="ssl-stat-value ssl-stat-value--blue">{domain_unknown}</div>
+            <div class="ssl-stat-sub">WHOIS ще не зчитаний або не підтримується</div>
+          </div>
+        </div>
+      </div>
+    </div>
+    """
+
+    return f"""
+    <html>
+      {BASE_HEAD}
+      <body>
+        {NAVBAR}
+        
+<style>
+  .ssl-stat-card {{
+    border-radius: 16px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-soft);
+    box-shadow: 0 12px 28px rgba(0,0,0,.18);
+  }}
+
+  .ssl-stat-card--muted {{
+    opacity: 0.92;
+  }}
+
+  .ssl-stat-card--danger {{
+    border-color: rgba(185,28,28,.75);
+  }}
+
+  .ssl-stat-card--warn {{
+    border-color: rgba(202,138,4,.75);
+  }}
+
+  .ssl-stat-label {{
+    font-size: .70rem;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    margin-bottom: .35rem;
+  }}
+
+  .ssl-stat-value {{
+    font-size: 1.9rem;
+    font-weight: 800;
+    line-height: 1.1;
+  }}
+
+  .ssl-stat-value--blue {{ color: #3b82f6; }}
+  .ssl-stat-value--green {{ color: #059669; }}
+  .ssl-stat-value--red   {{ color: #dc2626; }}
+
+  .ssl-stat-sub {{
+    font-size: .78rem;
+    color: var(--text-muted);
+    margin-top: .25rem;
+  }}
+
+  .ssl-ambient-title {{
+    color: var(--text-main);
+  }}
+
+  .ssl-alert-meta {{
+    color: var(--text-main);
+    font-weight: 600;
+    font-size: .8rem;
+  }}
+</style>
+
+        <div class="container-main">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <div>
+              <h1 class="h4 mb-1 ssl-ambient-title">SSL / Domain overview</h1>
+              <p class="text-muted-small mb-0">
+                Зведена інформація по SSL-сертифікатах та доменах для твоїх сайтів.
+              </p>
+            </div>
+            <div>
+              <a href="/ssl/refresh" class="btn btn-sm btn-outline-primary">
+                Refresh SSL / WHOIS
+              </a>
+            </div>
+          </div>
+
+          {alert_html}
+          {stats_cards_html}
+          {ssl_summary}
+          {domain_summary}
+
+          <div class="card mt-3">
+            <div class="card-body p-0">
+              <div class="table-responsive">
+                <table class="table table-hover table-sm mb-0 align-middle">
+                  <thead>
+                    <tr>
+                      <th scope="col">ID</th>
+                      <th scope="col">Website</th>
+                      <th scope="col">Domain</th>
+                      <th scope="col">SSL not after</th>
+                      <th scope="col">SSL status</th>
+                      <th scope="col">SSL last check</th>
+                      <th scope="col">Domain expiry</th>
+                      <th scope="col">Domain status</th>
+                      <th scope="col">Registrar</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows_html}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+        <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+      </body>
+    </html>
+    """
+
+
+@router.get("/ssl/refresh")
+def ssl_refresh(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Кнопка "Refresh SSL / WHOIS":
+
+    - дозволена не частіше ніж 1 раз на 15 хвилин для кожного юзера;
+    - шукає всі HTTPS-сайти поточного юзера;
+    - для кожного додає запис у ssl_refresh_queue зі status='pending',
+      якщо немає задачі зі статусами pending/processing;
+    - оновлює users.ssl_last_refresh_at;
+    - пише запис у ssl_logs;
+    - ставить msg=... у query string для відображення alert'а на /ssl.
+    """
+    now = datetime.datetime.utcnow()
+    ts = now.isoformat(timespec="seconds")
+
+    # Перевіряємо останній час ручного refresh'у для юзера
+    row = db.execute(
+        text(
+            """
+            SELECT ssl_last_refresh_at
+            FROM users
+            WHERE id = :uid
+            """
+        ),
+        {"uid": current_user.id},
+    ).first()
+
+    last_refresh_dt = None
+    if row and row[0]:
+        try:
+            last_refresh_dt = datetime.datetime.fromisoformat(row[0])
+        except Exception:
+            last_refresh_dt = None
+
+    if last_refresh_dt and (now - last_refresh_dt) < timedelta(minutes=15):
+        # Занадто часто – відмовляємо, нічого не додаємо в чергу
+        _log_event(
+            db=db,
+            website_id=None,
+            user_id=current_user.id,
+            event_type="ssl_refresh_request",
+            status="rate_limited",
+            message="User tried to refresh SSL/WHOIS more often than once per 15 minutes.",
+        )
+        db.commit()
+        return RedirectResponse(url="/ssl?msg=rate_limited", status_code=303)
+
+    # HTTPS-сайти поточного користувача
+    websites = (
+        db.query(Website)
+        .filter(Website.user_id == current_user.id)
+        .filter(Website.url.isnot(None))
+        .filter(Website.url.like("https://%"))
+        .order_by(Website.id.asc())
+        .all()
+    )
+
+    if not websites:
+        _log_event(
+            db=db,
+            website_id=None,
+            user_id=current_user.id,
+            event_type="ssl_refresh_request",
+            status="noop",
+            message="User pressed refresh but has no HTTPS websites.",
+        )
+        db.commit()
+        return RedirectResponse(url="/ssl?msg=noop", status_code=303)
+
+    added = 0
+
+    for w in websites:
+        # Перевіряємо, чи вже є задача по цьому сайту в pending/processing
+        existing = db.execute(
+            text(
+                """
+                SELECT 1 FROM ssl_refresh_queue
+                WHERE website_id = :wid AND status IN ('pending', 'processing')
+                LIMIT 1
+                """
+            ),
+            {"wid": w.id},
+        ).first()
+
+        if existing:
+            continue
+
+        db.execute(
+            text(
+                """
+                INSERT INTO ssl_refresh_queue (website_id, user_id, created_at, status)
+                VALUES (:wid, :uid, :created_at, 'pending')
+                """
+            ),
+            {
+                "wid": w.id,
+                "uid": current_user.id,
+                "created_at": ts,
+            },
+        )
+        added += 1
+
+    # Оновлюємо users.ssl_last_refresh_at
+    db.execute(
+        text(
+            """
+            UPDATE users
+            SET ssl_last_refresh_at = :ts
+            WHERE id = :uid
+            """
+        ),
+        {"ts": ts, "uid": current_user.id},
+    )
+
+    if added:
+        status = "queued"
+        log_msg = f"User enqueued {added} website(s) for SSL/WHOIS refresh."
+    else:
+        status = "noop"
+        log_msg = "User requested SSL/WHOIS refresh but no new tasks were enqueued (all already pending/processing)."
+
+    _log_event(
+        db=db,
+        website_id=None,
+        user_id=current_user.id,
+        event_type="ssl_refresh_request",
+        status=status,
+        message=log_msg,
+    )
+
+    db.commit()
+
+    # додаємо added у query string тільки якщо щось реально в черзі
+    if added:
+        return RedirectResponse(url=f"/ssl?msg=queued&added={added}", status_code=303)
+    else:
+        return RedirectResponse(url="/ssl?msg=noop", status_code=303)
